@@ -52,7 +52,7 @@ export function auditAlfaBranchRows(module: string, rows: ScopedAlfaRow[]) {
   return result;
 }
 
-export const ALFA_AUTO_MODULES = ['families', 'staff', 'groups', 'subscriptions'] as const;
+export const ALFA_AUTO_MODULES = ['families', 'staff', 'groups', 'subscriptions', 'finance'] as const;
 export type AlfaAutoModule = typeof ALFA_AUTO_MODULES[number];
 export type AlfaAutosync = {
   enabled: boolean; modules: AlfaAutoModule[]; scope: string;

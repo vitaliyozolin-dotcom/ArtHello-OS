@@ -260,8 +260,26 @@ export async function GET(request: Request) {
       operation.pnlArticle,
     ]).filter((value) => value && value !== "Не классифицировано"))].sort((left, right) => left.localeCompare(right, "ru"));
     // D069_FINANCE_OPERATION_ALLOCATION: raw bank fields are exposed read-only; allocations are explicit projection fields.
+    const paymentRegister = await env.DB.prepare(
+      "SELECT 1 FROM sqlite_master WHERE type='table' AND name='alfacrm_payment_register'"
+    ).first();
+    const linkedTotals = paymentRegister ? (await env.DB.prepare(
+      `SELECT target_type AS type, target_id AS id, SUM(amount_minor) AS amount
+       FROM alfacrm_receipt_links WHERE target_type='bank' OR (target_type='management'
+         AND target_id IN (SELECT id FROM financial_operations WHERE object_entity_id=?))
+       GROUP BY target_type,target_id`).bind(requestedBranchId).all()).results : [];
+    const crmPayments = paymentRegister ? (await env.DB.prepare(
+      `SELECT remote_branch AS branch, payment_id AS id, document_date AS date,
+        amount_minor AS amount, customer_id AS customer, article, purpose,
+        (SELECT group_concat(l.target_type||' '||l.target_id, ', ') FROM alfacrm_receipt_links l
+         WHERE l.remote_branch=p.remote_branch AND l.payment_id=p.payment_id) AS links
+       FROM alfacrm_payment_register p WHERE local_branch=? AND document_date>=? AND document_date<?
+       ORDER BY document_date DESC, remote_branch, payment_id`
+    ).bind(requestedBranchId, selectedPeriod + "-01", selectedPeriod + "-32").all()).results : [];
     return Response.json({
       selectedPeriod,
+      crmPayments,
+      linkedTotals,
       branch: { id: branch.id, name: branch.name },
       accountingStartDate: "2026-09-01",
       operations,

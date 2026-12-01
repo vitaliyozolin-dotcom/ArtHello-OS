@@ -675,10 +675,10 @@ test('unverified PayType directions never replace previous finance projections o
   const response = await post({ action: 'importModule', module: 'finance', transitionDate: '2026-09-01', previewToken: preview.previewToken });
   const result = await response.json();
   assert.equal(response.status, 200);
-  assert.equal(result.accepted, 0); assert.equal(result.rejected, 3);
+  assert.equal(result.accepted, 2); assert.equal(result.rejected, 1);
   assert.equal(result.state.modules.finance.status, 'error');
   assert.equal(result.state.modules.finance.previewToken, '');
-  assert.match(result.message, /сопоставление типов платежей/);
+  assert.equal(sql.prepare("SELECT COUNT(*) AS n FROM alfacrm_payment_register").get().n, 2);
   assert.equal(sql.prepare('SELECT last_success_at FROM integration_connections').get().last_success_at, previousSuccess);
   assert.deepEqual(sql.prepare('SELECT * FROM alfacrm_finance_snapshots').all(), previous);
   assert.deepEqual(sql.prepare("SELECT payload FROM alfacrm_raw_observations WHERE module='finance' ORDER BY record_id").all().map(row => JSON.parse(row.payload)), [items[1],items[2],items[0]]);
@@ -700,7 +700,7 @@ test('finance preview excludes historical payments when AlfaCRM ignores its date
   assert.equal(sql.prepare("SELECT COUNT(*) AS n FROM alfacrm_raw_observations WHERE module='finance'").get().n, 0);
 });
 
-test('an empty finance period remains explicitly blocked until payment direction is verified', async t => {
+test('an empty finance register completes without a bank posting', async t => {
   const { sql } = await prepareSubscriptions(t);
   mockRecords({ '1/pay/index': [] });
   const previewResponse = await post({ action: 'previewModule', module: 'finance', transitionDate: '2026-09-01' });
@@ -709,12 +709,12 @@ test('an empty finance period remains explicitly blocked until payment direction
   const result = await response.json();
   assert.equal(response.status, 200);
   assert.equal(result.accepted, 0); assert.equal(result.rejected, 0, 'do not fabricate rejected records');
-  assert.equal(result.projectionBlocked, true); assert.equal(result.complete, false);
-  assert.equal(result.state.modules.finance.status, 'error');
+  assert.equal(result.projectionBlocked, false); assert.equal(result.complete, true);
+  assert.equal(result.state.modules.finance.status, 'imported');
   assert.equal(result.state.modules.finance.previewToken, '');
-  assert.match(result.message, /сопоставление типов платежей/);
-  assert.equal(sql.prepare('SELECT last_success_at FROM integration_connections').get().last_success_at, previousSuccess);
-  assert.equal(sql.prepare("SELECT status FROM alfacrm_import_batches WHERE module='finance'").get().status, 'blocked');
+  assert.equal(sql.prepare("SELECT COUNT(*) AS n FROM alfacrm_payment_register").get().n, 0);
+  assert.notEqual(sql.prepare('SELECT last_success_at FROM integration_connections').get().last_success_at, previousSuccess);
+  assert.equal(sql.prepare("SELECT status FROM alfacrm_import_batches WHERE module='finance'").get().status, 'complete');
   assert.equal(sql.prepare('SELECT COUNT(*) AS n FROM alfacrm_finance_snapshots').get().n, 0);
 });
 

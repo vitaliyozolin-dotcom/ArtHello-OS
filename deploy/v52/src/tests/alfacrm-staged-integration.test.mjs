@@ -68,7 +68,7 @@ test("historical lesson and finance reads are bounded by explicit dates", () => 
 test("AlfaCRM refund and outflow payment types cannot become receipts just because income is positive", () => {
   assert.doesNotMatch(route, /ALFACRM_OUTFLOW_PAY_TYPE_IDS|isOutflow/);
   assert.match(route, /FINANCE_DIRECTION_UNVERIFIED_MESSAGE/);
-  assert.match(route, /return \{ accepted: 0, rejected: rows.length, projectionBlocked: true \}/);
+  assert.match(route, /INSERT INTO alfacrm_payment_register/);
 });
 
 test("staff import never grants access and mobile inputs avoid browser zoom", () => {

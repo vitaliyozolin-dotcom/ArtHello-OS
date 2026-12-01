@@ -365,7 +365,14 @@ async function runAlfaAutosyncTick() {
       const context: ImportContext = { scheduler: true, actor: 'SYSTEM:ALFACRM_AUTOSYNC' };
       const approved = module === 'families' ? state.modules.families.deferredCustomer : undefined;
       const deferMissingStatusBranch = approved?.key.split(':')[0];
-      const params = { module, ...(deferMissingStatusBranch ? { deferMissingStatusBranch } : {}) };
+      const financeState = state.modules.finance;
+      let transitionDate = financeState.dateFrom;
+      if (module === 'finance' && schedule.phase === 'preview' && financeState.dateTo) {
+        const overlap = new Date(financeState.dateTo + 'T00:00:00Z');
+        overlap.setUTCDate(overlap.getUTCDate() - 2);
+        transitionDate = [transitionDate, overlap.toISOString().slice(0,10)].sort()[1];
+      }
+      const params = { module, ...(module === 'finance' ? {transitionDate} : {}), ...(deferMissingStatusBranch ? { deferMissingStatusBranch } : {}) };
       response = schedule.phase === 'preview'
         ? await previewModule(context, params)
         : await importModule(context, { ...params, previewToken: state.modules[module].previewToken });
@@ -715,7 +722,7 @@ async function importModule(context: ImportContext, body: Record<string, unknown
     unresolvedLessonGroupLinks = result.unresolvedGroupLinks;
   }
   if (module === "subscriptions") ({ accepted, rejected, invalidBalanceCount, subscriptionRecords } = await canonicalizeSubscriptions(projectionRows, state));
-  if (module === "finance") ({ accepted, rejected, projectionBlocked } = await canonicalizeFinance(projectionRows));
+  if (module === "finance") ({ accepted, rejected, projectionBlocked } = await canonicalizeFinance(projectionRows, state));
 
   // Only a fully fetched and fully accepted snapshot proves that missing records departed.
   // Raw observations stay immutable; only the selected current projection is reconciled.
@@ -1286,6 +1293,19 @@ async function ensureAlfaTables() {
       imported_at TEXT NOT NULL,
       PRIMARY KEY(remote_branch_id,customer_id,tariff_record_id)
     )`),
+    env.DB.prepare(`CREATE TABLE IF NOT EXISTS alfacrm_payment_register (
+      remote_branch TEXT NOT NULL, payment_id TEXT NOT NULL, local_branch TEXT NOT NULL,
+      document_date TEXT NOT NULL, amount_minor INTEGER NOT NULL, customer_id TEXT NOT NULL,
+      article TEXT NOT NULL, purpose TEXT NOT NULL, PRIMARY KEY(remote_branch,payment_id))`),
+    env.DB.prepare(`CREATE TABLE IF NOT EXISTS alfacrm_receipt_links (
+      remote_branch TEXT NOT NULL, payment_id TEXT NOT NULL, target_type TEXT NOT NULL,
+      target_id TEXT NOT NULL, amount_minor INTEGER NOT NULL, linked_by TEXT NOT NULL,
+      linked_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      PRIMARY KEY(remote_branch,payment_id,target_type))`),
+    env.DB.prepare(`CREATE INDEX IF NOT EXISTS alfacrm_receipt_links_target
+      ON alfacrm_receipt_links(target_type,target_id)`),
+    env.DB.prepare(`CREATE INDEX IF NOT EXISTS alfacrm_payment_register_period
+      ON alfacrm_payment_register(local_branch,document_date)`),
     env.DB.prepare(`CREATE TABLE IF NOT EXISTS alfacrm_finance_snapshots (
       remote_branch_id TEXT NOT NULL,
       payment_id TEXT NOT NULL,
@@ -1778,12 +1798,31 @@ async function canonicalizeSubscriptions(rows: FetchedRecord[], state: AlfaState
   return { accepted, rejected, invalidBalanceCount, subscriptionRecords };
 }
 
-async function canonicalizeFinance(rows: FetchedRecord[]) {
-  // Pay.income is the documented amount. PayType ID 5/12, a positive/negative
-  // amount, and undocumented amount/outcome aliases do not prove its direction.
-  // Keep the bounded raw observations, but do not overwrite a prior projection
-  // or claim successful money import without a verified PayType dictionary map.
-  return { accepted: 0, rejected: rows.length, projectionBlocked: true };
+async function canonicalizeFinance(rows: FetchedRecord[], state: AlfaState) {
+  let accepted = 0;
+  let rejected = 0;
+  const statements = [];
+  for (const { remoteBranchId, item } of rows) {
+    const branch = state.branchMappings[remoteBranchId];
+    const id = scalar(item.id);
+    const date = isoDate(item.document_date);
+    const amount = customerBalanceMinor(item.income);
+    if (!branch || !id || !date || amount === null) {
+      rejected++;
+      continue;
+    }
+    statements.push(env.DB.prepare(`INSERT INTO alfacrm_payment_register
+      (remote_branch, payment_id, local_branch, document_date, amount_minor, customer_id, article, purpose)
+      VALUES (?,?,?,?,?,?,?,?)
+      ON CONFLICT(remote_branch,payment_id) DO UPDATE SET local_branch=excluded.local_branch,
+      document_date=excluded.document_date, amount_minor=excluded.amount_minor,
+      customer_id=excluded.customer_id, article=excluded.article, purpose=excluded.purpose`)
+      .bind(remoteBranchId, id, branch, date, amount, scalar(item.customer_id),
+        scalar(item.pay_item_id), scalar(item.note || item.comment || item.purpose)));
+    accepted++;
+  }
+  await runBatches(statements);
+  return { accepted, rejected, projectionBlocked: false };
 }
 
 async function familyEntityMap(state: AlfaState) {

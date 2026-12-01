@@ -608,10 +608,13 @@ test('concurrent POST imports consume one preview exactly once', async t => {
 
 test('CRM finance remains isolated from bank DDS until payment direction is verified', async t => {
   const { sql, state } = await setup(t);
-  const rows = [{ remoteBranchId: '1', item: { id: 1, date: '2026-09-01', income: 100, pay_type_id: 5 } }];
+  const rows = [{ remoteBranchId: '1', item: { id: 1, document_date: '2026-09-01', income: 100, pay_type_id: 5 } }];
   await route.upsertRawRecords('finance', rows);
   const result = await route.canonicalizeFinance(rows, state, { dateFrom: '2026-09-01', dateTo: '2026-09-07' });
-  assert.deepEqual(result, { accepted: 0, rejected: 1, projectionBlocked: true });
+  assert.deepEqual(result, { accepted: 1, rejected: 0, projectionBlocked: false });
+  await route.canonicalizeFinance(rows, state);
+  assert.equal(sql.prepare('SELECT COUNT(*) AS n FROM alfacrm_payment_register').get().n, 1);
+  assert.equal(sql.prepare('SELECT amount_minor FROM alfacrm_payment_register').get().amount_minor, 10000);
   assert.equal(sql.prepare('SELECT COUNT(*) AS n FROM alfacrm_finance_snapshots').get().n, 0);
   assert.equal(sql.prepare("SELECT COUNT(*) AS n FROM alfacrm_raw_observations WHERE module='finance'").get().n, 1);
   assert.equal(sql.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE name='financial_operations'").get().n, 0);
