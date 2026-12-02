@@ -686,6 +686,11 @@ function CrmComparison({data, busy, save}: {data: FinanceData; busy: boolean;
   const [picked, setPicked] = useState<string[]>([]);
   const [targetKey, setTargetKey] = useState("");
   const [filter, setFilter] = useState("");
+  const moscowToday = new Intl.DateTimeFormat("sv-SE", {timeZone:"Europe/Moscow", year:"numeric", month:"2-digit", day:"2-digit"}).format(new Date());
+  function priorDay(day: string) {
+    return new Date(Date.parse(day + "T12:00:00Z") - 86400000).toISOString().slice(0,10);
+  }
+  const [day, setDay] = useState(data.selectedPeriod === moscowToday.slice(0,7) ? moscowToday : "");
   const targets = [
     ...data.bankOperations.filter(row => isIncomingBankOperation(row.direction)).map(row => ({
       type: "bank", id: row.id, date: row.operationDate, amount: row.amountMinor, label: row.counterpartyName,
@@ -693,11 +698,14 @@ function CrmComparison({data, busy, save}: {data: FinanceData; busy: boolean;
     ...data.operations.filter(row => row.period === data.selectedPeriod && row.direction === "Поступление" && !row.bankOperationRef).map(row => ({
       type: "management", id: row.id, date: row.operationDate, amount: row.amountMinor, label: row.counterpartyLabel,
     })),
-  ];
+  ].filter(row => !day || row.date.slice(0,10) === day);
   const target = targets.find(row => row.type + ":" + row.id === targetKey);
   const linked = target ? data.linkedTotals?.find(row => row.type === target.type && row.id === target.id)?.amount ?? 0 : 0;
   const remaining = target ? target.amount - linked : 0;
-  const rows = data.crmPayments ?? [];
+  const paymentDay = target?.type === "management" ? day : day && priorDay(day);
+  const [allDates,setAllDates] = useState(false);
+  const rows = (data.crmPayments ?? []).filter(row => allDates || !paymentDay || row.date.slice(0,10) === paymentDay);
+  const pending = targets.filter(t => (data.linkedTotals?.find(l => l.type === t.type && l.id === t.id)?.amount ?? 0) < t.amount).length;
   const keyOf = (row: CrmPayment) => row.branch + ":" + row.id;
   const selected = rows.filter(row => picked.includes(keyOf(row)));
   const total = selected.reduce((sum,row) => sum + row.amount,0);
@@ -705,8 +713,11 @@ function CrmComparison({data, busy, save}: {data: FinanceData; busy: boolean;
     if (!target || !selected.length || total <= 0 || total > remaining || selected.length > 2000) return;
     if (await save({action:"linkAlfaReceipts", branchId:data.branch.id, targetType:target.type, operationId:target.id, payments:selected.map(keyOf)}, targetKey)) setPicked([]);
   }
-  return <details className="finance-panel"><summary>Оплаты AlfaCRM · {rows.length}</summary>
-    <label>Поступление по кассе или выписке <select value={targetKey} onChange={e => setTargetKey(e.target.value)}>
+  return <details className="finance-panel"><summary>Сверка поступлений · {pending ? "Требуют сверки: " + pending : "Открытых поступлений: 0"}</summary>
+    <label>Дата поступления <input type="date" value={day} onChange={e=>{setDay(e.target.value);setTargetKey("");setPicked([]);}} /></label>
+    {paymentDay && <p>Оплаты AlfaCRM за {paymentDay.split("-").reverse().join(".")}</p>}
+    <label><input type="checkbox" checked={allDates} onChange={e=>{setAllDates(e.target.checked);setPicked([]);}}/> Показать другие даты оплат</label>
+    <label>Поступление по кассе или выписке <select value={targetKey} onChange={e => { setTargetKey(e.target.value); setPicked([]); }}>
       <option value="">Выберите поступление</option>{targets.map(row => <option key={row.type+":"+row.id} value={row.type+":"+row.id}>
         {row.date} · {rubles(row.amount)} · {row.label} · {row.type === "bank" ? "Выписка" : "Реестр"}
       </option>)}</select></label>
