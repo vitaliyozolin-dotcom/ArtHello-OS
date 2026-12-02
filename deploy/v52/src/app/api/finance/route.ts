@@ -275,7 +275,7 @@ export async function GET(request: Request) {
          WHERE l.remote_branch=p.remote_branch AND l.payment_id=p.payment_id) AS links
        FROM alfacrm_payment_register p WHERE local_branch=? AND document_date>=? AND document_date<?
        ORDER BY document_date DESC, remote_branch, payment_id`
-    ).bind(requestedBranchId, selectedPeriod + "-01", selectedPeriod + "-32").all()).results : [];
+    ).bind(requestedBranchId, new Date(Date.parse(selectedPeriod + "-01T12:00:00Z") - 86400000).toISOString().slice(0,10), selectedPeriod + "-32").all()).results : [];
     return Response.json({
       selectedPeriod,
       crmPayments,
