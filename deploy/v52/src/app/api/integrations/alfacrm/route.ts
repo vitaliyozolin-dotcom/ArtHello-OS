@@ -627,10 +627,12 @@ async function importModule(context: ImportContext, body: Record<string, unknown
   const selectedBranches = mappedRemoteBranches(state);
   if (!selectedBranches.length) return privateJson({ error: "Сначала сопоставьте филиалы" }, 409);
   await assertMappedBranchAccess(context, state);
-  const params = moduleParams(module, body);
+  const storedModule = state.modules[module];
+  // Finance preview signs both dates. Import must reuse its server-stored end
+  // date even if the UTC day changes; the token, scope and TTL checks still apply.
+  const params = moduleParams(module, body, module === "finance" ? storedModule.dateTo || undefined : undefined);
   assertDeferralOwner(context, params.deferMissingStatusBranch, state.modules.families.deferredCustomer);
   if (!(await legacyMigrationEvidence(state)).complete) return privateJson({ error: "Обнаружен прежний формат AlfaCRM без истории наблюдений. Сначала требуется проверенный перенос источников; существующие записи сохранены." }, 409);
-  const storedModule = state.modules[module];
   const previewToken = clean(body.previewToken, 80);
   const signature = await previewSignatureFor(module, state, params);
   if (!previewToken || previewToken !== storedModule.previewToken || signature !== storedModule.previewSignature) {
@@ -2075,7 +2077,7 @@ function dependencyError(module: ModuleKey, state: AlfaState) {
   return "";
 }
 
-function moduleParams(module: ModuleKey, body: Record<string, unknown>) {
+function moduleParams(module: ModuleKey, body: Record<string, unknown>, financePreviewDateTo?: string) {
   const deferMissingStatusBranch = body.deferMissingStatusBranch;
   if (deferMissingStatusBranch !== undefined && (module !== 'families' || typeof deferMissingStatusBranch !== 'string' || !/^[1-9]\d*$/.test(deferMissingStatusBranch)))
     throw new AlfaApiError('Недопустимое исключение клиента', 400);
@@ -2090,8 +2092,8 @@ function moduleParams(module: ModuleKey, body: Record<string, unknown>) {
   }
   if (module === "finance") {
     dateFrom = clean(body.transitionDate ?? body.dateFrom, 10);
-    dateTo = today;
-    if (!isoDate(dateFrom) || dateFrom > today) throw new Error("Укажите корректную дату перехода для оплат");
+    dateTo = financePreviewDateTo ?? today;
+    if (!isoDate(dateFrom) || isoDate(dateTo) !== dateTo || dateFrom > dateTo || dateTo > today) throw new Error("Укажите корректную дату перехода для оплат");
     if (daysBetween(dateFrom, dateTo) > 730) throw new Error("Для первичного финансового импорта выберите дату перехода не старше двух лет");
   }
   return { dateFrom, dateTo, ...(typeof deferMissingStatusBranch === 'string' ? { deferMissingStatusBranch } : {}) };

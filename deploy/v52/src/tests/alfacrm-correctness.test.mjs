@@ -1562,3 +1562,64 @@ test('finance reconciliation migration preserves and invalidates conflicting leg
   await route.ensureAlfaTables();
   assert.equal(sql.prepare('SELECT COUNT(*) n FROM alfacrm_receipt_link_history').get().n,2);
 });
+
+test('finance autosync preserves the signed preview window across UTC midnight', async t => {
+  const {sql}=await prepareSubscriptions(t);
+  const boundary=new Date(Date.now()+86400000);
+  boundary.setUTCHours(0,0,0,0);
+  const before=boundary.getTime()-30000;
+  const previousDate=new Date(before).toISOString().slice(0,10);
+  const nextDate=boundary.toISOString().slice(0,10);
+  const payment={id:501,document_date:previousDate,income:100};
+  assert.equal((await financeRefresh([payment])).status,200);
+  harness.env.ALFACRM_AUTOSYNC_SECRET='c'.repeat(64);
+  t.mock.timers.enable({apis:['Date'],now:before});
+  assert.equal((await post({action:'setAutosync',enabled:true,modules:['finance']})).status,200);
+  const windows=[];
+  mockRecords({'1/pay/index':[payment,{...payment,id:502,document_date:nextDate}]},(path,body)=>{
+    if(path==='1/pay/index')windows.push([body.date_from,body.date_to]);
+  });
+  const tick=()=>route.POST(new Request('https://arthello.example.test/api/integrations/alfacrm',{
+    method:'POST',headers:{'x-arthello-alfa-autosync':'c'.repeat(64)},body:'{}',
+  }));
+  harness.actor=null;
+  assert.equal((await (await tick()).json()).outcome,'pending');
+  assert.equal((await route.readState()).modules.finance.dateTo,previousDate);
+  t.mock.timers.setTime(boundary.getTime()+31000);
+  assert.equal((await (await tick()).json()).outcome,'complete');
+  let state=await route.readState();
+  assert.equal(state.autosync.enabled,true);
+  assert.equal(state.modules.finance.dateTo,previousDate);
+  assert.deepEqual(windows[0],windows[1]);
+  assert.equal(sql.prepare("SELECT COUNT(*) n FROM alfacrm_payment_register WHERE payment_id='502'").get().n,0);
+  // The next preview advances the end date; no new-day records are lost.
+  state.autosync.nextAt=0; await route.persistState(state);
+  assert.equal((await (await tick()).json()).outcome,'pending');
+  state=await route.readState();
+  assert.equal(state.modules.finance.dateTo,nextDate);
+  assert.equal(windows[2][1],nextDate.replaceAll('-','.'));
+  t.mock.timers.setTime(boundary.getTime()+92000);
+  assert.equal((await (await tick()).json()).outcome,'complete');
+  assert.equal(sql.prepare("SELECT COUNT(*) n FROM alfacrm_payment_register WHERE payment_id='502'").get().n,1);
+
+  // The manual path also retains the server-signed window. Changing the start
+  // date or token still fails; a client dateTo cannot broaden the preview.
+  harness.actor=actor();
+  assert.equal((await post({action:'setAutosync',enabled:false})).status,200);
+  t.mock.timers.setTime(boundary.getTime()+86400000-30000);
+  const preview=await post({action:'previewModule',module:'finance',transitionDate:previousDate});
+  assert.equal(preview.status,200);
+  const {previewToken}=await preview.json();
+  t.mock.timers.setTime(boundary.getTime()+86400000+31000);
+  const thirdDate=new Date(Date.now()).toISOString().slice(0,10);
+  assert.equal((await post({action:'importModule',module:'finance',transitionDate:nextDate,previewToken})).status,409);
+  assert.equal((await post({action:'importModule',module:'finance',transitionDate:previousDate,previewToken:'wrong'})).status,409);
+  const imported=await post({action:'importModule',module:'finance',transitionDate:previousDate,dateTo:thirdDate,previewToken});
+  assert.equal(imported.status,200);
+  assert.equal((await route.readState()).modules.finance.dateTo,nextDate);
+  const expired=await post({action:'previewModule',module:'finance',transitionDate:previousDate});
+  assert.equal(expired.status,200);
+  const expiredToken=(await expired.json()).previewToken;
+  t.mock.timers.setTime(Date.now()+31*60000);
+  assert.equal((await post({action:'importModule',module:'finance',transitionDate:previousDate,previewToken:expiredToken})).status,409);
+});
