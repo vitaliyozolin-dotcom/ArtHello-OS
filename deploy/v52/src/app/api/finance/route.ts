@@ -261,25 +261,31 @@ export async function GET(request: Request) {
     ]).filter((value) => value && value !== "Не классифицировано"))].sort((left, right) => left.localeCompare(right, "ru"));
     // D069_FINANCE_OPERATION_ALLOCATION: raw bank fields are exposed read-only; allocations are explicit projection fields.
     const paymentRegister = await env.DB.prepare(
-      "SELECT 1 FROM sqlite_master WHERE type='table' AND name='alfacrm_payment_register'"
+      "SELECT 1 FROM sqlite_master WHERE type='table' AND name='alfacrm_payment_missing'"
     ).first();
-    const linkedTotals = paymentRegister ? (await env.DB.prepare(
-      `SELECT target_type AS type, target_id AS id, SUM(amount_minor) AS amount
-       FROM alfacrm_receipt_links WHERE target_type='bank' OR (target_type='management'
-         AND target_id IN (SELECT id FROM financial_operations WHERE object_entity_id=?))
-       GROUP BY target_type,target_id`).bind(requestedBranchId).all()).results : [];
-    const crmPayments = paymentRegister ? (await env.DB.prepare(
+    const [totalsResult, registerResult] = paymentRegister ? await env.DB.batch([env.DB.prepare(
+      `SELECT l.target_type AS type, l.target_id AS id, SUM(l.amount_minor) AS amount
+       FROM alfacrm_receipt_links l JOIN alfacrm_payment_register p USING(remote_branch,payment_id)
+       WHERE l.amount_minor=p.amount_minor AND p.amount_minor>0
+         AND NOT EXISTS (SELECT 1 FROM alfacrm_payment_missing m WHERE m.remote_branch=p.remote_branch AND m.payment_id=p.payment_id)
+         AND (l.target_type='bank' OR (l.target_type='management'
+         AND l.target_id IN (SELECT id FROM financial_operations WHERE object_entity_id=?)))
+       GROUP BY l.target_type,l.target_id`).bind(requestedBranchId), env.DB.prepare(
       `SELECT remote_branch AS branch, payment_id AS id, document_date AS date,
         amount_minor AS amount, customer_id AS customer, article, purpose,
         (SELECT group_concat(l.target_type||' '||l.target_id, ', ') FROM alfacrm_receipt_links l
          WHERE l.remote_branch=p.remote_branch AND l.payment_id=p.payment_id) AS links
        FROM alfacrm_payment_register p WHERE local_branch=? AND document_date>=? AND document_date<?
+         AND NOT EXISTS (SELECT 1 FROM alfacrm_payment_missing m WHERE m.remote_branch=p.remote_branch AND m.payment_id=p.payment_id)
        ORDER BY document_date DESC, remote_branch, payment_id`
-    ).bind(requestedBranchId, new Date(Date.parse(selectedPeriod + "-01T12:00:00Z") - 86400000).toISOString().slice(0,10), selectedPeriod + "-32").all()).results : [];
+    ).bind(requestedBranchId, new Date(Date.parse(selectedPeriod + "-01T12:00:00Z") - 86400000).toISOString().slice(0,10), selectedPeriod + "-32")]) : [null, null];
+    const linkedTotals = totalsResult?.results ?? [];
+    const crmPayments = registerResult?.results ?? [];
     return Response.json({
       selectedPeriod,
       crmPayments,
       linkedTotals,
+      crmReconciliationReady: Boolean(paymentRegister),
       branch: { id: branch.id, name: branch.name },
       accountingStartDate: "2026-09-01",
       operations,

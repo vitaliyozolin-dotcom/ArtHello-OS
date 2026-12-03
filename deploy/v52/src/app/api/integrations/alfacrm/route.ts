@@ -722,7 +722,21 @@ async function importModule(context: ImportContext, body: Record<string, unknown
     unresolvedLessonGroupLinks = result.unresolvedGroupLinks;
   }
   if (module === "subscriptions") ({ accepted, rejected, invalidBalanceCount, subscriptionRecords } = await canonicalizeSubscriptions(projectionRows, state));
-  if (module === "finance") ({ accepted, rejected, projectionBlocked } = await canonicalizeFinance(projectionRows, state));
+  if (module === "finance") {
+    ({ accepted, rejected, projectionBlocked } = await canonicalizeFinance(projectionRows, state));
+    // Missing is evidence only after every page in every selected branch was
+    // fetched and all scoped records passed validation. Raw observations stay.
+    if (complete && rejected === 0 && !projectionBlocked) {
+      await env.DB.batch(selectedBranches.map(branch => env.DB.prepare(`INSERT INTO alfacrm_payment_missing
+        (remote_branch,payment_id,batch_id)
+        SELECT p.remote_branch,p.payment_id,? FROM alfacrm_payment_register p
+        WHERE p.remote_branch=? AND p.document_date BETWEEN ? AND ?
+          AND NOT EXISTS (SELECT 1 FROM alfacrm_raw_observations o WHERE o.batch_id=?
+            AND o.module='finance' AND o.remote_branch_id=p.remote_branch AND o.record_id=p.payment_id)
+        ON CONFLICT(remote_branch,payment_id) DO NOTHING`)
+        .bind(batchId, branch, params.dateFrom, params.dateTo, batchId)));
+    }
+  }
 
   // Only a fully fetched and fully accepted snapshot proves that missing records departed.
   // Raw observations stay immutable; only the selected current projection is reconciled.
@@ -775,7 +789,7 @@ async function importModule(context: ImportContext, body: Record<string, unknown
       deferredCustomer,
       invalidBalanceCount,
       projectionBlocked,
-      complete: complete && !projectionBlocked,
+      complete: complete && !projectionBlocked && (module !== "finance" || rejected === 0),
       cursor: nextCursor,
       selectedRemoteBranches: selectedBranches,
       dateFrom: params.dateFrom,
@@ -793,7 +807,7 @@ async function importModule(context: ImportContext, body: Record<string, unknown
     invalidBalanceCount,
     ...(module === "subscriptions" ? { subscriptionRecords } : {}),
     projectionBlocked,
-    complete: complete && !projectionBlocked,
+    complete: complete && !projectionBlocked && (module !== "finance" || rejected === 0),
     nextCursor,
     message: rejected || projectionBlocked
       ? moduleState.note
@@ -914,7 +928,7 @@ async function fetchModuleRecords(session: AlfaSession, module: ModuleKey, branc
     } else {
       continue;
     }
-    const items = await fetchPaged(session, path, filters);
+    const items = await fetchPaged(session, path, filters, module === "finance");
     if (module === 'families') {
       const dictionary = await fetchPaged(session, `${remoteBranchId}/study-status/index`, {});
       rows.push(...resolveCustomerStatuses(items, dictionary).map(({ record, statusName }) => ({ remoteBranchId, item: record, statusName })));
@@ -922,6 +936,8 @@ async function fetchModuleRecords(session: AlfaSession, module: ModuleKey, branc
       // AlfaCRM can return historical payments even when date_from/date_to are
       // supplied. Never stage a payment outside the requested transition range.
       const scoped = items.filter(item => {
+        if (item.branch_id !== undefined && item.branch_id !== null && scalar(item.branch_id) !== remoteBranchId)
+          throw new AlfaApiError('AlfaCRM вернула оплату другого филиала. Полнота загрузки не подтверждена.');
         const date = isoDate(item.document_date);
         if (!date) throw new AlfaApiError('AlfaCRM вернула оплату без проверяемой даты документа. Загрузка остановлена.');
         return date >= params.dateFrom && date <= params.dateTo;
@@ -968,7 +984,7 @@ function currentProjectionRows(module: ModuleKey, rows: FetchedRecord[], deferre
   return scoped.filter(row => customerPolicy(row.statusName).include);
 }
 
-async function fetchPaged(session: AlfaSession, path: string, filters: JsonRecord) {
+async function fetchPaged(session: AlfaSession, path: string, filters: JsonRecord, requireTotal = false) {
   const items: JsonRecord[] = [];
   const seenPages = new Set<string>();
   const seenIds = new Set<string>();
@@ -983,6 +999,7 @@ async function fetchPaged(session: AlfaSession, path: string, filters: JsonRecor
     const payload = await readJson(response);
     const pageItems = listItems(payload);
     const total = totalItems(payload);
+    if (requireTotal && total === null && expectedTotal === null) throw new AlfaApiError("AlfaCRM не подтвердила общее количество оплат. Загрузка остановлена; прежние сверки сохранены.");
     if (total !== null) {
       if (expectedTotal !== null && total !== expectedTotal) throw new AlfaApiError("Список AlfaCRM изменился во время чтения. Повторите предпросмотр.");
       expectedTotal = total;
@@ -1224,6 +1241,7 @@ async function ensureAlfaTables() {
       remote_branch_id TEXT NOT NULL,module TEXT NOT NULL,record_id TEXT NOT NULL,
       payload TEXT NOT NULL,payload_hash TEXT NOT NULL,observed_at TEXT NOT NULL
     )`),
+    env.DB.prepare(`CREATE INDEX IF NOT EXISTS alfacrm_raw_observations_batch_record ON alfacrm_raw_observations(batch_id,module,remote_branch_id,record_id)`),
     env.DB.prepare(`CREATE TABLE IF NOT EXISTS alfacrm_current_records (
       remote_branch_id TEXT NOT NULL,module TEXT NOT NULL,record_id TEXT NOT NULL,
       observation_id TEXT NOT NULL REFERENCES alfacrm_raw_observations(id),active INTEGER NOT NULL DEFAULT 1,
@@ -1302,6 +1320,68 @@ async function ensureAlfaTables() {
       target_id TEXT NOT NULL, amount_minor INTEGER NOT NULL, linked_by TEXT NOT NULL,
       linked_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
       PRIMARY KEY(remote_branch,payment_id,target_type))`),
+    // The existing link table is the active projection. Invalidations retain the
+    // exact original link (including actor and timestamp) in append-only history.
+    env.DB.prepare(`CREATE TABLE IF NOT EXISTS alfacrm_receipt_link_history (
+      id INTEGER PRIMARY KEY, remote_branch TEXT NOT NULL, payment_id TEXT NOT NULL,
+      target_type TEXT NOT NULL, target_id TEXT NOT NULL, amount_minor INTEGER NOT NULL,
+      linked_by TEXT NOT NULL, linked_at TEXT NOT NULL, reason TEXT NOT NULL,
+      source_batch_id TEXT NOT NULL DEFAULT '', invalidated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)`),
+    env.DB.prepare(`CREATE TABLE IF NOT EXISTS alfacrm_payment_missing (
+      remote_branch TEXT NOT NULL,payment_id TEXT NOT NULL,batch_id TEXT NOT NULL,
+      missing_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,PRIMARY KEY(remote_branch,payment_id))`),
+    env.DB.prepare(`CREATE TRIGGER IF NOT EXISTS alfacrm_receipt_history_no_update
+      BEFORE UPDATE ON alfacrm_receipt_link_history BEGIN SELECT RAISE(ABORT,'AlfaCRM receipt history is append-only'); END`),
+    env.DB.prepare(`CREATE TRIGGER IF NOT EXISTS alfacrm_receipt_history_no_delete
+      BEFORE DELETE ON alfacrm_receipt_link_history BEGIN SELECT RAISE(ABORT,'AlfaCRM receipt history is append-only'); END`),
+    // Upgrade already stored links conservatively: no automatic choice between
+    // two conflicting receipts, and no continued counting of a stale amount.
+    env.DB.prepare(`INSERT INTO alfacrm_receipt_link_history
+      (remote_branch,payment_id,target_type,target_id,amount_minor,linked_by,linked_at,reason)
+      SELECT l.remote_branch,l.payment_id,l.target_type,l.target_id,l.amount_minor,l.linked_by,l.linked_at,'legacy_conflict'
+      FROM alfacrm_receipt_links l
+      WHERE (l.remote_branch,l.payment_id) IN (SELECT remote_branch,payment_id FROM alfacrm_receipt_links
+        GROUP BY remote_branch,payment_id HAVING COUNT(*)>1)
+        OR NOT EXISTS (SELECT 1 FROM alfacrm_payment_register p WHERE p.remote_branch=l.remote_branch
+          AND p.payment_id=l.payment_id AND p.amount_minor=l.amount_minor AND p.amount_minor>0)`),
+    env.DB.prepare(`DELETE FROM alfacrm_receipt_links AS l
+      WHERE (l.remote_branch,l.payment_id) IN (SELECT remote_branch,payment_id FROM alfacrm_receipt_links
+        GROUP BY remote_branch,payment_id HAVING COUNT(*)>1)
+        OR NOT EXISTS (SELECT 1 FROM alfacrm_payment_register p WHERE p.remote_branch=l.remote_branch
+          AND p.payment_id=l.payment_id AND p.amount_minor=l.amount_minor AND p.amount_minor>0)`),
+    env.DB.prepare(`CREATE UNIQUE INDEX IF NOT EXISTS alfacrm_receipt_links_payment
+      ON alfacrm_receipt_links(remote_branch,payment_id)`),
+    env.DB.prepare(`CREATE TRIGGER IF NOT EXISTS alfacrm_receipt_link_current
+      BEFORE INSERT ON alfacrm_receipt_links WHEN NOT EXISTS (
+        SELECT 1 FROM alfacrm_payment_register p WHERE p.remote_branch=NEW.remote_branch
+          AND p.payment_id=NEW.payment_id AND p.amount_minor=NEW.amount_minor AND p.amount_minor>0
+          AND NOT EXISTS (SELECT 1 FROM alfacrm_payment_missing m WHERE m.remote_branch=p.remote_branch AND m.payment_id=p.payment_id))
+      BEGIN SELECT RAISE(ABORT,'AlfaCRM payment is not current'); END`),
+    env.DB.prepare(`CREATE TRIGGER IF NOT EXISTS alfacrm_payment_changed
+      AFTER UPDATE ON alfacrm_payment_register
+      WHEN OLD.amount_minor<>NEW.amount_minor OR OLD.local_branch<>NEW.local_branch
+        OR OLD.document_date<>NEW.document_date OR OLD.customer_id<>NEW.customer_id
+      BEGIN
+        INSERT INTO alfacrm_receipt_link_history
+          (remote_branch,payment_id,target_type,target_id,amount_minor,linked_by,linked_at,reason,source_batch_id)
+          SELECT remote_branch,payment_id,target_type,target_id,amount_minor,linked_by,linked_at,'payment_changed',
+            COALESCE((SELECT o.batch_id FROM alfacrm_current_records c JOIN alfacrm_raw_observations o ON o.id=c.observation_id
+              WHERE c.module='finance' AND c.remote_branch_id=NEW.remote_branch AND c.record_id=NEW.payment_id),'')
+          FROM alfacrm_receipt_links WHERE remote_branch=NEW.remote_branch AND payment_id=NEW.payment_id;
+        DELETE FROM alfacrm_receipt_links WHERE remote_branch=NEW.remote_branch AND payment_id=NEW.payment_id;
+      END`),
+    env.DB.prepare(`CREATE TRIGGER IF NOT EXISTS alfacrm_payment_disappeared
+      AFTER INSERT ON alfacrm_payment_missing BEGIN
+        INSERT INTO alfacrm_receipt_link_history
+          (remote_branch,payment_id,target_type,target_id,amount_minor,linked_by,linked_at,reason,source_batch_id)
+          SELECT remote_branch,payment_id,target_type,target_id,amount_minor,linked_by,linked_at,'payment_missing',NEW.batch_id
+          FROM alfacrm_receipt_links WHERE remote_branch=NEW.remote_branch AND payment_id=NEW.payment_id;
+        DELETE FROM alfacrm_receipt_links WHERE remote_branch=NEW.remote_branch AND payment_id=NEW.payment_id;
+      END`),
+    env.DB.prepare(`CREATE TRIGGER IF NOT EXISTS alfacrm_payment_seen_again
+      AFTER UPDATE ON alfacrm_payment_register BEGIN
+        DELETE FROM alfacrm_payment_missing WHERE remote_branch=NEW.remote_branch AND payment_id=NEW.payment_id;
+      END`),
     env.DB.prepare(`CREATE INDEX IF NOT EXISTS alfacrm_receipt_links_target
       ON alfacrm_receipt_links(target_type,target_id)`),
     env.DB.prepare(`CREATE INDEX IF NOT EXISTS alfacrm_payment_register_period
@@ -1807,7 +1887,7 @@ async function canonicalizeFinance(rows: FetchedRecord[], state: AlfaState) {
     const id = scalar(item.id);
     const date = isoDate(item.document_date);
     const amount = customerBalanceMinor(item.income);
-    if (!branch || !id || !date || amount === null) {
+    if (!branch || !/^\d+$/.test(id) || !date || amount === null) {
       rejected++;
       continue;
     }
@@ -2019,7 +2099,7 @@ function moduleParams(module: ModuleKey, body: Record<string, unknown>) {
 
 async function previewSignatureFor(module: ModuleKey, state: AlfaState, params: { dateFrom: string; dateTo: string }) {
   const mappings = Object.entries(state.branchMappings).sort(([left], [right]) => left.localeCompare(right));
-  const sourceContract = module === 'families' ? CUSTOMER_POLICY_CONTRACT : module === "subscriptions" ? SUBSCRIPTION_SOURCE_CONTRACT : module === "finance" ? "pay-direction-unverified-v2" : undefined;
+  const sourceContract = module === 'families' ? CUSTOMER_POLICY_CONTRACT : module === "subscriptions" ? SUBSCRIPTION_SOURCE_CONTRACT : module === "finance" ? "pay-direction-unverified-v3-reconciliation" : undefined;
   return hashText(JSON.stringify({ scopeContract: ALFA_SCOPE_CONTRACT, endpoint: state.endpoint, connectedAt: state.connectedAt, module, mappings, educationRouting: Object.entries(state.educationRouting ?? {}).sort(), params, sourceContract }));
 }
 

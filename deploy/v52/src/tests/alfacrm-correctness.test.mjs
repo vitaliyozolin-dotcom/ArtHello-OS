@@ -1416,3 +1416,149 @@ test('unassigned source lessons remain facts without invented roster or group vi
  assert.equal(sql.prepare('SELECT count(*) n FROM alfacrm_lesson_facts').get().n,2);
  assert.equal(sql.prepare('SELECT count(*) n FROM alfacrm_projection_lineage').get().n,2);
 });
+
+async function financeRefresh(items, from = '2026-09-01', beforeImport) {
+  mockRecords({ '1/pay/index': items });
+  const preview = await post({ action: 'previewModule', module: 'finance', transitionDate: from });
+  assert.equal(preview.status, 200, await preview.clone().text());
+  const { previewToken } = await preview.json();
+  if (beforeImport) beforeImport();
+  return post({ action: 'importModule', module: 'finance', transitionDate: from, previewToken });
+}
+
+test('finance reconciliation invalidates changed amounts but keeps the original link', async t => {
+  const { sql } = await prepareSubscriptions(t);
+  const payment = { id: 501, document_date: '2026-09-02', income: 100 };
+  assert.equal((await financeRefresh([payment])).status, 200);
+  sql.exec("INSERT INTO alfacrm_receipt_links(remote_branch,payment_id,target_type,target_id,amount_minor,linked_by) VALUES('1','501','bank','b1',10000,'fixture')");
+  assert.equal((await financeRefresh([{ ...payment, income: 40 }])).status, 200);
+  assert.equal(sql.prepare("SELECT COUNT(*) n FROM alfacrm_receipt_links").get().n, 0);
+  assert.equal(sql.prepare("SELECT amount_minor FROM alfacrm_receipt_link_history").get().amount_minor, 10000);
+});
+
+test('finance reconciliation archives only missing payments in a complete scoped refresh', async t => {
+  const { sql } = await prepareSubscriptions(t);
+  const payment = { id: 501, document_date: '2026-09-02', income: 100 };
+  const old = { id: 502, document_date: '2026-09-01', income: 70 };
+  assert.equal((await financeRefresh([payment, old])).status, 200);
+  sql.exec("INSERT INTO alfacrm_receipt_links(remote_branch,payment_id,target_type,target_id,amount_minor,linked_by) VALUES('1','501','bank','b1',10000,'fixture')");
+  assert.equal((await financeRefresh([], '2026-09-02')).status, 200);
+  assert.equal(sql.prepare("SELECT COUNT(*) n FROM alfacrm_receipt_links").get().n, 0);
+  assert.deepEqual(sql.prepare("SELECT payment_id FROM alfacrm_payment_missing ORDER BY payment_id").all().map(row => row.payment_id), ['501']);
+  assert.equal(sql.prepare("SELECT COUNT(*) n FROM alfacrm_payment_register").get().n, 2);
+});
+
+// Exercise the actual receipt action and SELECTs against the same SQLite
+// fixture. Only the unrelated role/branch check and D1 response shape are mocked.
+const receiptActionSource = readFileSync(resolve('app/api/finance-actions/route.ts'), 'utf8');
+const receiptAction = await import(dataModule(stripTypeScriptTypes(
+  'const env={get DB(){return globalThis.__alfaCorrectness.receiptDB;}}; const clean=(v,n)=>typeof v==="string"?v.trim().slice(0,n):""; const canManageBranch=async()=>true;\n' +
+  receiptActionSource.slice(receiptActionSource.indexOf('async function linkAlfaReceipts('), receiptActionSource.indexOf('async function addOperationComment(')) +
+  '\nexport {linkAlfaReceipts};', { mode: 'strip' })));
+const financeReadSource = readFileSync(resolve('app/api/finance/route.ts'), 'utf8');
+const totalsSql = financeReadSource.match(/\x60SELECT l\.target_type AS type[\s\S]+?\x60/)[0].slice(1,-1);
+const registerSql = financeReadSource.match(/\x60SELECT remote_branch AS branch[\s\S]+?\x60/)[0].slice(1,-1);
+
+function receiptFixture(sql) {
+  sql.exec(`CREATE TABLE bank_transactions(id TEXT PRIMARY KEY,amount_minor INTEGER,direction TEXT,currency TEXT,status TEXT);
+    INSERT INTO bank_transactions VALUES('b1',10000,'credit','RUB','booked'),('b2',10000,'credit','RUB','booked');
+    CREATE TABLE financial_operations(id TEXT PRIMARY KEY,amount_minor INTEGER,direction TEXT,object_entity_id TEXT,bank_operation_ref TEXT);
+    INSERT INTO financial_operations VALUES('m1',10000,'Поступление','BR-SCHOOL','');`);
+  const statement = (query,args=[]) => ({
+    bind(...values) { return statement(query,values); },
+    async first() { return sql.prepare(query).get(...args); },
+    async run() { return {meta:{changes:Number(sql.prepare(query).run(...args).changes)}}; },
+  });
+  harness.receiptDB={prepare: query=>statement(query)};
+  return {
+    link: (id,amount,type='bank',target='b1') => receiptAction.linkAlfaReceipts(actor(),{
+      branchId:'BR-SCHOOL',targetType:type,operationId:target,payments:Array.isArray(id)?id:[id],paymentAmounts:Array.isArray(amount)?amount:[amount]}),
+    totals: () => sql.prepare(totalsSql).all('BR-SCHOOL'),
+    register: () => sql.prepare(registerSql).all('BR-SCHOOL','2026-09-01','2026-10-01'),
+  };
+}
+
+test('finance reconciliation action and read model never count stale or duplicate links', async t => {
+  const { sql } = await prepareSubscriptions(t);
+  const api = receiptFixture(sql);
+  const payment = {id:501,document_date:'2026-09-02',income:100};
+  assert.equal((await financeRefresh([payment])).status,200);
+  assert.equal((await api.link('1:501',10000)).status,200);
+  assert.equal(api.totals()[0].amount,10000);
+  assert.equal((await api.link('1:501',10000,'management','m1')).status,409);
+  assert.equal((await financeRefresh([{...payment,income:40}])).status,200);
+  assert.equal(api.totals().length,0);
+  assert.equal(api.register()[0].links,null);
+  assert.equal((await api.link('1:501',10000)).status,409,'outdated client amount must fail');
+  assert.equal((await api.link('1:501',4000)).status,200);
+  assert.equal(api.totals()[0].amount,4000);
+  assert.equal((await financeRefresh([{...payment,income:40}])).status,200);
+  assert.equal(api.totals()[0].amount,4000,'unchanged repeat keeps active link');
+  assert.equal(sql.prepare('SELECT COUNT(*) n FROM alfacrm_receipt_link_history').get().n,1);
+  assert.equal((await financeRefresh([])).status,200);
+  assert.equal(api.totals().length,0);
+  assert.equal(api.register().length,0);
+  assert.equal((await api.link('1:501',4000)).status,409);
+  assert.equal((await financeRefresh([{...payment,income:40}])).status,200);
+  assert.equal(api.register()[0].links,null,'reappearance requires a fresh confirmation');
+  assert.equal((await api.link('1:501',4000)).status,200);
+  assert.equal(api.totals()[0].amount,4000);
+  const history=sql.prepare('SELECT amount_minor,reason,linked_by,source_batch_id FROM alfacrm_receipt_link_history ORDER BY id').all();
+  assert.deepEqual(history.map(r=>[r.amount_minor,r.reason,r.linked_by]),[[10000,'payment_changed','fixture@example.test'],[4000,'payment_missing','fixture@example.test']]);
+  assert.ok(history.every(row=>sql.prepare("SELECT 1 FROM alfacrm_import_batches WHERE id=? AND module='finance'").get(row.source_batch_id)));
+  assert.throws(()=>sql.exec('DELETE FROM alfacrm_receipt_link_history'));
+});
+
+test('finance reconciliation refuses to infer absence from rejected rows, partial pages or network errors', async t => {
+  const {sql}=await prepareSubscriptions(t);
+  const api=receiptFixture(sql);
+  const payment={id:501,document_date:'2026-09-02',income:100};
+  assert.equal((await financeRefresh([payment])).status,200);
+  assert.equal((await api.link('1:501',10000)).status,200);
+  const invalid=await financeRefresh([{id:999,document_date:'2026-09-02',income:'invalid'}]);
+  assert.equal(invalid.status,200);
+  const partial=await invalid.json();
+  assert.equal(partial.rejected,1);
+  assert.equal(partial.complete,false);
+  for (const upstream of [
+    () => Response.json({items:[],total:1}),
+    () => Response.json({items:[]}),
+    () => Response.json({items:[{...payment,branch_id:2}],total:1}),
+    body => body.page===0 ? Response.json({items:[{...payment,id:777}],total:2}) : Response.json({}, {status:503}),
+    () => { throw new Error('synthetic network failure'); },
+  ]) {
+    const response=await financeRefresh([payment],'2026-09-01',()=>mockRecords({'1/pay/index':upstream}));
+    assert.notEqual(response.status,200);
+    assert.equal(api.totals()[0].amount,10000);
+    assert.equal(api.register().length,1);
+    assert.equal(sql.prepare('SELECT COUNT(*) n FROM alfacrm_payment_missing').get().n,0);
+  }
+  assert.equal(sql.prepare('SELECT COUNT(*) n FROM alfacrm_receipt_link_history').get().n,0);
+});
+
+test('finance reconciliation preserves other branches and rejects a partial selection atomically', async t => {
+  const {sql}=await prepareSubscriptions(t);
+  const api=receiptFixture(sql);
+  sql.exec("INSERT INTO alfacrm_payment_register VALUES('2','501','BR-NURSERY','2026-09-02',10000,'','','')");
+  sql.exec("INSERT INTO alfacrm_receipt_links(remote_branch,payment_id,target_type,target_id,amount_minor,linked_by) VALUES('2','501','bank','b2',10000,'other')");
+  const p={id:501,document_date:'2026-09-02',income:40};
+  assert.equal((await financeRefresh([p,{...p,id:502,income:70}])).status,200);
+  assert.equal((await api.link(['1:501','1:502'],[4000,7000])).status,409,'selection exceeds receipt');
+  assert.equal((await api.link(['1:501','1:999'],[4000,1000])).status,409,'one missing row rejects entire selection');
+  assert.equal(sql.prepare("SELECT COUNT(*) n FROM alfacrm_receipt_links WHERE remote_branch='1'").get().n,0);
+  assert.equal((await financeRefresh([])).status,200);
+  assert.equal(sql.prepare("SELECT COUNT(*) n FROM alfacrm_receipt_links WHERE remote_branch='2'").get().n,1);
+  assert.equal(sql.prepare("SELECT COUNT(*) n FROM alfacrm_payment_missing WHERE remote_branch='2'").get().n,0);
+});
+
+test('finance reconciliation migration preserves and invalidates conflicting legacy links idempotently', async t => {
+  const {sql}=await prepareSubscriptions(t);
+  sql.exec('DROP INDEX alfacrm_receipt_links_payment; DROP TRIGGER alfacrm_receipt_link_current;');
+  sql.exec("INSERT INTO alfacrm_payment_register VALUES('1','501','BR-SCHOOL','2026-09-02',4000,'','','')");
+  sql.exec("INSERT INTO alfacrm_receipt_links(remote_branch,payment_id,target_type,target_id,amount_minor,linked_by) VALUES('1','501','bank','b1',10000,'old'),('1','501','management','m1',4000,'old')");
+  await route.ensureAlfaTables();
+  assert.equal(sql.prepare('SELECT COUNT(*) n FROM alfacrm_receipt_links').get().n,0);
+  assert.equal(sql.prepare('SELECT COUNT(*) n FROM alfacrm_receipt_link_history').get().n,2);
+  await route.ensureAlfaTables();
+  assert.equal(sql.prepare('SELECT COUNT(*) n FROM alfacrm_receipt_link_history').get().n,2);
+});

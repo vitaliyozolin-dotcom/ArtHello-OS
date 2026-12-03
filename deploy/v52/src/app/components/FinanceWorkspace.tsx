@@ -117,6 +117,7 @@ type CrmPayment = { branch: string; id: string; date: string; amount: number; cu
 
 type FinanceData = {
   crmPayments: CrmPayment[];
+  crmReconciliationReady?: boolean;
   linkedTotals: Array<{type:string; id:string; amount:number}>;
   selectedPeriod: string;
   branch: { id: string; name: string };
@@ -684,6 +685,7 @@ function readFinanceCsrfCookie() {
 function CrmComparison({data, busy, save}: {data: FinanceData; busy: boolean;
   save: (body: Record<string, unknown>, key: string) => Promise<boolean>}) {
   const [picked, setPicked] = useState<string[]>([]);
+  useEffect(() => { setPicked([]); }, [data.crmPayments]);
   const [targetKey, setTargetKey] = useState("");
   const [filter, setFilter] = useState("");
   const moscowToday = new Intl.DateTimeFormat("sv-SE", {timeZone:"Europe/Moscow", year:"numeric", month:"2-digit", day:"2-digit"}).format(new Date());
@@ -707,13 +709,16 @@ function CrmComparison({data, busy, save}: {data: FinanceData; busy: boolean;
   const rows = (data.crmPayments ?? []).filter(row => allDates || !paymentDay || row.date.slice(0,10) === paymentDay);
   const pending = targets.filter(t => (data.linkedTotals?.find(l => l.type === t.type && l.id === t.id)?.amount ?? 0) < t.amount).length;
   const keyOf = (row: CrmPayment) => row.branch + ":" + row.id;
-  const selected = rows.filter(row => picked.includes(keyOf(row)));
+  const selectionKey = (row: CrmPayment) => keyOf(row) + ":" + row.amount;
+  const selectable = (row: CrmPayment) => !row.links && row.amount > 0;
+  const selected = rows.filter(row => selectable(row) && picked.includes(selectionKey(row)));
   const total = selected.reduce((sum,row) => sum + row.amount,0);
   async function recordComparison() {
     if (!target || !selected.length || total <= 0 || total > remaining || selected.length > 2000) return;
-    if (await save({action:"linkAlfaReceipts", branchId:data.branch.id, targetType:target.type, operationId:target.id, payments:selected.map(keyOf)}, targetKey)) setPicked([]);
+    if (await save({action:"linkAlfaReceipts", branchId:data.branch.id, targetType:target.type, operationId:target.id, payments:selected.map(keyOf), paymentAmounts:selected.map(row => row.amount)}, targetKey)) setPicked([]);
   }
   return <details className="finance-panel"><summary>Сверка поступлений · {pending ? "Требуют сверки: " + pending : "Открытых поступлений: 0"}</summary>
+    {data.crmReconciliationReady === false && <p>Перед сверкой обновите оплаты AlfaCRM. Прежние связи сохранены.</p>}
     <label>Дата поступления <input type="date" value={day} onChange={e=>{setDay(e.target.value);setTargetKey("");setPicked([]);}} /></label>
     {paymentDay && <p>Оплаты AlfaCRM за {paymentDay.split("-").reverse().join(".")}</p>}
     <label><input type="checkbox" checked={allDates} onChange={e=>{setAllDates(e.target.checked);setPicked([]);}}/> Показать другие даты оплат</label>
@@ -723,7 +728,7 @@ function CrmComparison({data, busy, save}: {data: FinanceData; busy: boolean;
       </option>)}</select></label>
     <label>Поиск по оплатам <input value={filter} onChange={e => setFilter(e.target.value)} /></label>
     <div>{rows.filter(row => Object.values(row).join(" ").toLowerCase().includes(filter.toLowerCase())).map(row => <label key={keyOf(row)} style={{display:"block"}}>
-      <input type="checkbox" checked={picked.includes(keyOf(row))} onChange={e => setPicked(e.target.checked ? [...picked,keyOf(row)] : picked.filter(key => key !== keyOf(row)))} />
+      <input type="checkbox" disabled={!selectable(row)} checked={selectable(row) && picked.includes(selectionKey(row))} onChange={e => setPicked(e.target.checked ? [...picked,selectionKey(row)] : picked.filter(key => key !== selectionKey(row)))} />
       {row.date} · № {row.id} · {rubles(row.amount)} · клиент {row.customer} · статья {row.article} {row.purpose} {row.links && " · Связано: " + row.links}
     </label>)}</div>
     <p>Выбрано {rubles(total)}{target && " · Осталось сверить " + rubles(remaining - total)}</p>
