@@ -71,7 +71,7 @@ async function linkAlfaReceipts(context: AuthenticatedRequestContext, body: Reco
       || amounts.some(amount => !Number.isSafeInteger(amount) || amount <= 0))
     return Response.json({error:"Проверьте выбранные оплаты"}, {status:400});
   if (!await canManageBranch(context, branch)) return Response.json({error:"Филиал недоступен"}, {status:403});
-  if (!await env.DB.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='alfacrm_payment_missing'").first())
+  if (!await env.DB.prepare("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='alfacrm_management_receipt_changed'").first())
     return Response.json({error:"Обновите оплаты AlfaCRM перед сверкой"}, {status:409});
   const source = type === "bank"
     ? "SELECT amount_minor FROM bank_transactions WHERE id=? AND direction IN ('Поступление','credit','incoming') AND currency='RUB' AND lower(status)='booked'"

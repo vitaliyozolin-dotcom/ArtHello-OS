@@ -1414,6 +1414,54 @@ async function ensureAlfaTables() {
       PRIMARY KEY(remote_branch_id,customer_id)
     )`),
   ]);
+  // Production initializes core finance tables first. Import-only fixtures may
+  // intentionally omit them; no receipt can be saved before these guards exist.
+  if (await env.DB.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='financial_operations'").first()) {
+    const invalidLink = `l.target_type='management' AND NOT EXISTS (
+      SELECT 1 FROM financial_operations f JOIN alfacrm_payment_register p
+        ON p.remote_branch=l.remote_branch AND p.payment_id=l.payment_id
+      WHERE f.id=l.target_id AND f.object_entity_id=p.local_branch AND f.direction='Поступление'
+        AND f.bank_operation_ref='' AND f.amount_minor>=l.amount_minor)`;
+    await env.DB.batch([
+      // A stale link from an older release is archived, never reassigned.
+      env.DB.prepare(`INSERT INTO alfacrm_receipt_link_history
+        (remote_branch,payment_id,target_type,target_id,amount_minor,linked_by,linked_at,reason)
+        SELECT l.remote_branch,l.payment_id,l.target_type,l.target_id,l.amount_minor,l.linked_by,l.linked_at,'management_receipt_invalid'
+        FROM alfacrm_receipt_links l WHERE ${invalidLink}`),
+      env.DB.prepare(`DELETE FROM alfacrm_receipt_links AS l WHERE ${invalidLink}`),
+      env.DB.prepare(`CREATE TRIGGER IF NOT EXISTS alfacrm_management_receipt_link_valid
+        BEFORE INSERT ON alfacrm_receipt_links WHEN NEW.target_type='management' AND NOT EXISTS (
+          SELECT 1 FROM financial_operations f JOIN alfacrm_payment_register p
+            ON p.remote_branch=NEW.remote_branch AND p.payment_id=NEW.payment_id
+          WHERE f.id=NEW.target_id AND f.object_entity_id=p.local_branch AND f.direction='Поступление'
+            AND f.bank_operation_ref='' AND f.amount_minor>=NEW.amount_minor
+              +(SELECT COALESCE(SUM(amount_minor),0) FROM alfacrm_receipt_links
+                WHERE target_type='management' AND target_id=NEW.target_id))
+        BEGIN SELECT RAISE(ABORT,'Management receipt is not eligible for reconciliation'); END`),
+      // All mutation paths, including classification, share the same atomic
+      // invalidation. An unchanged branch/classification retains its link.
+      env.DB.prepare(`CREATE TRIGGER IF NOT EXISTS alfacrm_management_receipt_changed
+        AFTER UPDATE OF id,object_entity_id,amount_minor,direction,bank_operation_ref ON financial_operations
+        WHEN OLD.id IS NOT NEW.id OR OLD.object_entity_id IS NOT NEW.object_entity_id
+          OR OLD.amount_minor IS NOT NEW.amount_minor OR OLD.direction IS NOT NEW.direction
+          OR OLD.bank_operation_ref IS NOT NEW.bank_operation_ref
+        BEGIN
+          INSERT INTO alfacrm_receipt_link_history
+            (remote_branch,payment_id,target_type,target_id,amount_minor,linked_by,linked_at,reason)
+            SELECT remote_branch,payment_id,target_type,target_id,amount_minor,linked_by,linked_at,'management_receipt_changed'
+            FROM alfacrm_receipt_links WHERE target_type='management' AND target_id=OLD.id;
+          DELETE FROM alfacrm_receipt_links WHERE target_type='management' AND target_id=OLD.id;
+        END`),
+      env.DB.prepare(`CREATE TRIGGER IF NOT EXISTS alfacrm_management_receipt_deleted
+        AFTER DELETE ON financial_operations BEGIN
+          INSERT INTO alfacrm_receipt_link_history
+            (remote_branch,payment_id,target_type,target_id,amount_minor,linked_by,linked_at,reason)
+            SELECT remote_branch,payment_id,target_type,target_id,amount_minor,linked_by,linked_at,'management_receipt_deleted'
+            FROM alfacrm_receipt_links WHERE target_type='management' AND target_id=OLD.id;
+          DELETE FROM alfacrm_receipt_links WHERE target_type='management' AND target_id=OLD.id;
+        END`),
+    ]);
+  }
 }
 
 async function upsertRawRecords(module: ModuleKey, rows: FetchedRecord[], batchId = crypto.randomUUID(), deferredKey?: string) {

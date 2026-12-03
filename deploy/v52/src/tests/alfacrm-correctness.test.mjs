@@ -38,7 +38,7 @@ let source = stripTypeScriptTypes(readFileSync(resolve('app/api/integrations/alf
     assert.ok(adapters[name], `Unexpected dependency ${name}: update the explicit fixture adapter`);
     return `from "${adapters[name]}"`;
   });
-source += '\nexport {storedScopeAudit,defaultState,persistState,readState,ensureAlfaTables,upsertRawRecords,canonicalizeFamilies,canonicalizeStaff,canonicalizeGroups,canonicalizeLessons,canonicalizeSubscriptions,canonicalizeFinance,importModule,previewModule,previewSignatureFor,normalizeEndpoint,alfaFetch,fetchPaged,fetchModuleRecords};\n//# sourceURL=alfacrm-correctness-fixture.mjs';
+source += '\nexport {storedScopeAudit,defaultState,persistState,readState,ensureAlfaTables,upsertRawRecords,canonicalizeFamilies,canonicalizeStaff,canonicalizeGroups,canonicalizeLessons,canonicalizeSubscriptions,canonicalizeFinance,importModule,previewModule,previewSignatureFor,normalizeEndpoint,alfaFetch,fetchPaged,fetchModuleRecords};\nexport function resetRequestThrottle(){lastRequestStartedAt=0;}\n//# sourceURL=alfacrm-correctness-fixture.mjs';
 const route = await import(dataModule(source));
 const branches = [{ id: 'BR-SCHOOL', name: 'School' }, { id: 'BR-NURSERY', name: 'Nursery' }];
 const session = { endpoint: 'https://fixture.s20.online', token: 'synthetic-token-for-tests', email: 'fixture@example.test', apiKey: 'synthetic-key', appKey: '' };
@@ -1564,6 +1564,7 @@ test('finance reconciliation migration preserves and invalidates conflicting leg
 });
 
 test('finance autosync preserves the signed preview window across UTC midnight', async t => {
+  t.after(() => route.resetRequestThrottle());
   const {sql}=await prepareSubscriptions(t);
   const boundary=new Date(Date.now()+86400000);
   boundary.setUTCHours(0,0,0,0);
@@ -1622,4 +1623,70 @@ test('finance autosync preserves the signed preview window across UTC midnight',
   const expiredToken=(await expired.json()).previewToken;
   t.mock.timers.setTime(Date.now()+31*60000);
   assert.equal((await post({action:'importModule',module:'finance',transitionDate:previousDate,previewToken:expiredToken})).status,409);
+});
+
+test('finance reconciliation releases management payments when receipt moves to another branch', async t => {
+  const {sql}=await prepareSubscriptions(t);
+  const api=receiptFixture(sql);
+  const payment={id:501,document_date:'2026-09-02',income:100};
+  assert.equal((await financeRefresh([payment])).status,200);
+  assert.equal((await api.link('1:501',10000,'management','m1')).status,200);
+  assert.equal(api.totals()[0].amount,10000);
+  sql.exec("UPDATE financial_operations SET object_entity_id='BR-NURSERY' WHERE id='m1'");
+  assert.equal(sql.prepare(totalsSql).all('BR-NURSERY').length,0,'school payment cannot reconcile nursery receipt');
+  assert.equal(api.totals().length,0);
+  assert.equal(api.register()[0].links,null);
+  assert.equal(sql.prepare("SELECT COUNT(*) n FROM alfacrm_receipt_links").get().n,0);
+  assert.equal(sql.prepare("SELECT amount_minor FROM alfacrm_receipt_link_history").get().amount_minor,10000);
+  assert.equal((await api.link('1:501',10000,'management','m1')).status,409);
+  assert.equal((await api.link('1:501',10000,'bank','b1')).status,200);
+});
+
+test('finance reconciliation archives material management receipt changes atomically', async t => {
+  const {sql}=await prepareSubscriptions(t);
+  const api=receiptFixture(sql);
+  const payment={id:501,document_date:'2026-09-02',income:100};
+  assert.equal((await financeRefresh([payment])).status,200);
+  assert.equal((await api.link('1:501',10000,'management','m1')).status,200);
+  sql.exec("UPDATE financial_operations SET object_entity_id=object_entity_id WHERE id='m1'");
+  assert.equal(api.totals()[0].amount,10000,'unchanged classification retains the reconciliation');
+  sql.exec("BEGIN; UPDATE financial_operations SET object_entity_id='BR-NURSERY' WHERE id='m1'; ROLLBACK;");
+  assert.equal(api.totals()[0].amount,10000,'rollback preserves the active link');
+  assert.equal(sql.prepare("SELECT COUNT(*) n FROM alfacrm_receipt_link_history").get().n,0);
+  for (const [change,restore] of [
+    ["amount_minor=15000","amount_minor=10000"],
+    ["direction='Списание'","direction='Поступление'"],
+    ["bank_operation_ref='b1'","bank_operation_ref=''"],
+  ]) {
+    sql.exec(`UPDATE financial_operations SET ${change} WHERE id='m1'`);
+    assert.equal(api.totals().length,0);
+    assert.equal(api.register()[0].links,null);
+    sql.exec(`UPDATE financial_operations SET ${restore} WHERE id='m1'`);
+    assert.equal(api.totals().length,0,'restoring the receipt requires fresh confirmation');
+    assert.equal((await api.link('1:501',10000,'management','m1')).status,200);
+  }
+  sql.exec("DELETE FROM financial_operations WHERE id='m1'");
+  assert.equal(api.totals().length,0);
+  assert.equal(api.register()[0].links,null);
+  assert.equal((await api.link('1:501',10000,'management','m1')).status,409);
+  assert.deepEqual(sql.prepare("SELECT reason FROM alfacrm_receipt_link_history ORDER BY id").all().map(row=>row.reason),
+    ['management_receipt_changed','management_receipt_changed','management_receipt_changed','management_receipt_deleted']);
+  assert.equal((await api.link('1:501',10000,'bank','b1')).status,200);
+});
+
+test('finance reconciliation migration archives mismatched management receipts and rejects direct stale links', async t => {
+  const {sql}=await prepareSubscriptions(t);
+  const api=receiptFixture(sql);
+  const payment={id:501,document_date:'2026-09-02',income:100};
+  assert.equal((await financeRefresh([payment])).status,200);
+  assert.equal((await api.link('1:501',10000,'management','m1')).status,200);
+  // Simulate an existing inconsistent link from before the new schema guard.
+  sql.exec("DROP TRIGGER alfacrm_management_receipt_changed; UPDATE financial_operations SET object_entity_id='BR-NURSERY' WHERE id='m1'");
+  assert.equal(sql.prepare(totalsSql).all('BR-NURSERY').length,0,'read-side scope guard excludes stale links even before migration');
+  await route.ensureAlfaTables();
+  assert.equal(api.register()[0].links,null);
+  assert.equal(sql.prepare("SELECT reason FROM alfacrm_receipt_link_history").get().reason,'management_receipt_invalid');
+  assert.throws(()=>sql.exec("INSERT INTO alfacrm_receipt_links(remote_branch,payment_id,target_type,target_id,amount_minor,linked_by) VALUES('1','501','management','m1',10000,'fixture')"));
+  await route.ensureAlfaTables();
+  assert.equal(sql.prepare("SELECT COUNT(*) n FROM alfacrm_receipt_link_history").get().n,1);
 });

@@ -261,7 +261,7 @@ export async function GET(request: Request) {
     ]).filter((value) => value && value !== "Не классифицировано"))].sort((left, right) => left.localeCompare(right, "ru"));
     // D069_FINANCE_OPERATION_ALLOCATION: raw bank fields are exposed read-only; allocations are explicit projection fields.
     const paymentRegister = await env.DB.prepare(
-      "SELECT 1 FROM sqlite_master WHERE type='table' AND name='alfacrm_payment_missing'"
+      "SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='alfacrm_management_receipt_changed'"
     ).first();
     const [totalsResult, registerResult] = paymentRegister ? await env.DB.batch([env.DB.prepare(
       `SELECT l.target_type AS type, l.target_id AS id, SUM(l.amount_minor) AS amount
@@ -269,7 +269,9 @@ export async function GET(request: Request) {
        WHERE l.amount_minor=p.amount_minor AND p.amount_minor>0
          AND NOT EXISTS (SELECT 1 FROM alfacrm_payment_missing m WHERE m.remote_branch=p.remote_branch AND m.payment_id=p.payment_id)
          AND (l.target_type='bank' OR (l.target_type='management'
-         AND l.target_id IN (SELECT id FROM financial_operations WHERE object_entity_id=?)))
+         AND EXISTS (SELECT 1 FROM financial_operations f WHERE f.id=l.target_id
+           AND f.object_entity_id=? AND f.object_entity_id=p.local_branch
+           AND f.direction='Поступление' AND f.bank_operation_ref='' AND f.amount_minor>=l.amount_minor)))
        GROUP BY l.target_type,l.target_id`).bind(requestedBranchId), env.DB.prepare(
       `SELECT remote_branch AS branch, payment_id AS id, document_date AS date,
         amount_minor AS amount, customer_id AS customer, article, purpose,
