@@ -74,12 +74,10 @@ export async function savePulsePlan(
       updatedAt: new Date().toISOString(),
       updatedBy: userId,
     };
-    await tx
-      .insert(settingsTable)
-      .values({
-        key: `pulse-plan-history:v1:${body.month}:${String(plan.revision).padStart(10, "0")}`,
-        value: JSON.stringify(plan),
-      });
+    await tx.insert(settingsTable).values({
+      key: `pulse-plan-history:v1:${body.month}:${String(plan.revision).padStart(10, "0")}`,
+      value: JSON.stringify(plan),
+    });
     await tx
       .update(settingsTable)
       .set({ value: JSON.stringify(plan), updatedAt: new Date(plan.updatedAt) })

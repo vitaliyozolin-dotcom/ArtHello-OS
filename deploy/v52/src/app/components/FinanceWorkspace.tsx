@@ -113,7 +113,12 @@ type FinanceBankSynchronization = {
   errorCount: number;
 };
 
+type CrmPayment = { branch: string; id: string; date: string; amount: number; customer: string; article: string; purpose: string; links: string | null };
+
 type FinanceData = {
+  crmPayments: CrmPayment[];
+  crmReconciliationReady?: boolean;
+  linkedTotals: Array<{type:string; id:string; amount:number}>;
   selectedPeriod: string;
   branch: { id: string; name: string };
   accountingStartDate: string;
@@ -538,6 +543,8 @@ export function FinanceWorkspace({ role, notify, onTasksChanged, onOpenIntegrati
       </div> : null}
 
       {tab === "articles" ? <FinanceArticlesWorkspace key={`${period}:${data.articleCatalog.revision}`} catalog={data.articleCatalog} permissions={data.articlePermissions} operations={data.operations} period={period} busy={Boolean(busy)} action={action} showOperations={(ids) => { setPreviewIds(ids); setDirection("Все направления"); setQuery(""); setTab("register"); }} /> : null}
+      {tab === "register" && <CrmComparison key={JSON.stringify([data.branch.id,period])}
+        data={data} busy={Boolean(busy)} save={action} />}
       {tab === "register" ? (
         <div className="finance-panel">
           <div className="finance-panel-head"><div><p>{data.branch.name}</p><h2>Операции для разнесения</h2></div><span className="finance-count">{filteredOperations.length} к обработке</span></div>
@@ -672,4 +679,61 @@ function classificationOptions(catalog: ArticleCatalog, report: "cashflow" | "pn
 function readFinanceCsrfCookie() {
   const value = document.cookie.split(";").map(part => part.trim()).find(part => part.startsWith("__Host-arthello_csrf="));
   try { return value ? decodeURIComponent(value.slice("__Host-arthello_csrf=".length)) : ""; } catch { return ""; }
+}
+
+
+function CrmComparison({data, busy, save}: {data: FinanceData; busy: boolean;
+  save: (body: Record<string, unknown>, key: string) => Promise<boolean>}) {
+  const [selection, setSelection] = useState<{ snapshot: CrmPayment[]; keys: string[] }>(() => ({ snapshot: data.crmPayments, keys: [] }));
+  // A fresh server snapshot invalidates the entire selection, without an effect.
+  const picked = selection.snapshot === data.crmPayments ? selection.keys : [];
+  const setPicked = (keys: string[]) => setSelection({ snapshot: data.crmPayments, keys });
+  const [targetKey, setTargetKey] = useState("");
+  const [filter, setFilter] = useState("");
+  const moscowToday = new Intl.DateTimeFormat("sv-SE", {timeZone:"Europe/Moscow", year:"numeric", month:"2-digit", day:"2-digit"}).format(new Date());
+  function priorDay(day: string) {
+    return new Date(Date.parse(day + "T12:00:00Z") - 86400000).toISOString().slice(0,10);
+  }
+  const [day, setDay] = useState(data.selectedPeriod === moscowToday.slice(0,7) ? moscowToday : "");
+  const targets = [
+    ...data.bankOperations.filter(row => isIncomingBankOperation(row.direction)).map(row => ({
+      type: "bank", id: row.id, date: row.operationDate, amount: row.amountMinor, label: row.counterpartyName,
+    })),
+    ...data.operations.filter(row => row.period === data.selectedPeriod && row.direction === "Поступление" && !row.bankOperationRef).map(row => ({
+      type: "management", id: row.id, date: row.operationDate, amount: row.amountMinor, label: row.counterpartyLabel,
+    })),
+  ].filter(row => !day || row.date.slice(0,10) === day);
+  const target = targets.find(row => row.type + ":" + row.id === targetKey);
+  const linked = target ? data.linkedTotals?.find(row => row.type === target.type && row.id === target.id)?.amount ?? 0 : 0;
+  const remaining = target ? target.amount - linked : 0;
+  const paymentDay = target?.type === "management" ? day : day && priorDay(day);
+  const [allDates,setAllDates] = useState(false);
+  const rows = (data.crmPayments ?? []).filter(row => allDates || !paymentDay || row.date.slice(0,10) === paymentDay);
+  const pending = targets.filter(t => (data.linkedTotals?.find(l => l.type === t.type && l.id === t.id)?.amount ?? 0) < t.amount).length;
+  const keyOf = (row: CrmPayment) => row.branch + ":" + row.id;
+  const selectionKey = (row: CrmPayment) => keyOf(row) + ":" + row.amount;
+  const selectable = (row: CrmPayment) => !row.links && row.amount > 0;
+  const selected = rows.filter(row => selectable(row) && picked.includes(selectionKey(row)));
+  const total = selected.reduce((sum,row) => sum + row.amount,0);
+  async function recordComparison() {
+    if (!target || !selected.length || total <= 0 || total > remaining || selected.length > 2000) return;
+    if (await save({action:"linkAlfaReceipts", branchId:data.branch.id, targetType:target.type, operationId:target.id, payments:selected.map(keyOf), paymentAmounts:selected.map(row => row.amount)}, targetKey)) setPicked([]);
+  }
+  return <details className="finance-panel"><summary>Сверка поступлений · {pending ? "Требуют сверки: " + pending : "Открытых поступлений: 0"}</summary>
+    {data.crmReconciliationReady === false && <p>Перед сверкой обновите оплаты AlfaCRM. Прежние связи сохранены.</p>}
+    <label>Дата поступления <input type="date" value={day} onChange={e=>{setDay(e.target.value);setTargetKey("");setPicked([]);}} /></label>
+    {paymentDay && <p>Оплаты AlfaCRM за {paymentDay.split("-").reverse().join(".")}</p>}
+    <label><input type="checkbox" checked={allDates} onChange={e=>{setAllDates(e.target.checked);setPicked([]);}}/> Показать другие даты оплат</label>
+    <label>Поступление по кассе или выписке <select value={targetKey} onChange={e => { setTargetKey(e.target.value); setPicked([]); }}>
+      <option value="">Выберите поступление</option>{targets.map(row => <option key={row.type+":"+row.id} value={row.type+":"+row.id}>
+        {row.date} · {rubles(row.amount)} · {row.label} · {row.type === "bank" ? "Выписка" : "Реестр"}
+      </option>)}</select></label>
+    <label>Поиск по оплатам <input value={filter} onChange={e => setFilter(e.target.value)} /></label>
+    <div>{rows.filter(row => Object.values(row).join(" ").toLowerCase().includes(filter.toLowerCase())).map(row => <label key={keyOf(row)} style={{display:"block"}}>
+      <input type="checkbox" disabled={!selectable(row)} checked={selectable(row) && picked.includes(selectionKey(row))} onChange={e => setPicked(e.target.checked ? [...picked,selectionKey(row)] : picked.filter(key => key !== selectionKey(row)))} />
+      {row.date} · № {row.id} · {rubles(row.amount)} · клиент {row.customer} · статья {row.article} {row.purpose} {row.links && " · Связано: " + row.links}
+    </label>)}</div>
+    <p>Выбрано {rubles(total)}{target && " · Осталось сверить " + rubles(remaining - total)}</p>
+    <button disabled={busy || !target || !selected.length || total <= 0 || total > remaining || selected.length > 2000} onClick={() => void recordComparison()}>Связать с поступлением</button>
+  </details>;
 }

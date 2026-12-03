@@ -38,7 +38,7 @@ test('data rejection, scope error and stalled chunks pause automatic writes', ()
   }
 });
 test('only permitted scope can be scheduled', () => {
-  for (const modules of [[], ['finance'], ['lessons'], ['groups'], ['subscriptions']]) {
+  for (const modules of [[], ['unknown'], ['lessons'], ['groups'], ['subscriptions']]) {
     assert.throws(() => newAlfaAutosync(modules, 'scope', 0));
   }
 });

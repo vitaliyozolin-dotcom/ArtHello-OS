@@ -43,6 +43,7 @@ export async function POST(request: Request) {
       await saveArticleCatalog(env.DB, snapshot, catalog, actor, action);
       return Response.json({ catalog, message: action === "createArticle" ? "Черновик статьи создан" : action === "approveArticle" ? "Статья утверждена" : "Статья перенесена в архив" });
     }
+    if (action === "linkAlfaReceipts") return await linkAlfaReceipts(context, body);
     if (action === "classifyOperation") return await classifyOperation(context, body);
     if (action === "addOperationComment") return addOperationComment(context, body);
     if (action === "addCorrection") return addCorrection(context, body);
@@ -56,6 +57,41 @@ export async function POST(request: Request) {
     if (error instanceof FinanceArticleError) return Response.json({ error: error.message }, { status: error.status });
     return Response.json({ error: "Не удалось сохранить финансовое действие. Обновите страницу перед повтором." }, { status: 500 });
   }
+}
+
+async function linkAlfaReceipts(context: AuthenticatedRequestContext, body: Record<string, unknown>) {
+  const branch = clean(body.branchId, 120);
+  const target = clean(body.operationId, 80);
+  const type = body.targetType;
+  const keys = body.payments;
+  const amounts = body.paymentAmounts;
+  if (!target || !branch || (type !== "bank" && type !== "management") || !Array.isArray(keys)
+      || !keys.length || keys.length > 2000 || keys.some(k => typeof k !== "string" || !/^\d+:\d+$/.test(k))
+      || new Set(keys).size !== keys.length || !Array.isArray(amounts) || amounts.length !== keys.length
+      || amounts.some(amount => !Number.isSafeInteger(amount) || amount <= 0))
+    return Response.json({error:"Проверьте выбранные оплаты"}, {status:400});
+  if (!await canManageBranch(context, branch)) return Response.json({error:"Филиал недоступен"}, {status:403});
+  if (!await env.DB.prepare("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='alfacrm_management_receipt_changed'").first())
+    return Response.json({error:"Обновите оплаты AlfaCRM перед сверкой"}, {status:409});
+  const source = type === "bank"
+    ? "SELECT amount_minor FROM bank_transactions WHERE id=? AND direction IN ('Поступление','credit','incoming') AND currency='RUB' AND lower(status)='booked'"
+    : "SELECT amount_minor FROM financial_operations WHERE id=? AND direction='Поступление' AND object_entity_id=? AND bank_operation_ref=''";
+  // One SQLite write checks the current amounts and reserves the entire selection atomically.
+  const result = await env.DB.prepare(`WITH target AS (${source}), selection AS (
+      SELECT p.* FROM alfacrm_payment_register p JOIN json_each(?) j
+      ON p.remote_branch||':'||p.payment_id=json_extract(j.value,'$.key')
+      AND p.amount_minor=json_extract(j.value,'$.amount') WHERE p.local_branch=?
+      AND NOT EXISTS (SELECT 1 FROM alfacrm_payment_missing m WHERE m.remote_branch=p.remote_branch AND m.payment_id=p.payment_id)
+    ) INSERT INTO alfacrm_receipt_links(remote_branch,payment_id,target_type,target_id,amount_minor,linked_by)
+    SELECT remote_branch,payment_id,?,?,amount_minor,? FROM selection
+    WHERE (SELECT COUNT(*) FROM selection)=?
+      AND (SELECT MIN(amount_minor) FROM selection)>0
+      AND (SELECT SUM(amount_minor) FROM selection) <= (SELECT amount_minor FROM target)
+        - (SELECT COALESCE(SUM(amount_minor),0) FROM alfacrm_receipt_links WHERE target_type=? AND target_id=?)
+      AND NOT EXISTS (SELECT 1 FROM alfacrm_receipt_links l JOIN selection s USING(remote_branch,payment_id))`).bind(target, ...(type === "management" ? [branch] : []),
+        JSON.stringify(keys.map((key,index) => ({key,amount:amounts[index]}))), branch, type, target, context.actor, keys.length, type, target).run();
+  if (result.meta.changes !== keys.length) return Response.json({error:"Сумма или связь изменилась. Обновите реестр и проверьте подбор."},{status:409});
+  return Response.json({message:"Сверка сохранена"});
 }
 
 async function addOperationComment(context: AuthenticatedRequestContext, body: Record<string, unknown>) {
