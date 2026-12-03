@@ -684,8 +684,10 @@ function readFinanceCsrfCookie() {
 
 function CrmComparison({data, busy, save}: {data: FinanceData; busy: boolean;
   save: (body: Record<string, unknown>, key: string) => Promise<boolean>}) {
-  const [picked, setPicked] = useState<string[]>([]);
-  useEffect(() => { setPicked([]); }, [data.crmPayments]);
+  const [selection, setSelection] = useState<{ snapshot: CrmPayment[]; keys: string[] }>(() => ({ snapshot: data.crmPayments, keys: [] }));
+  // A fresh server snapshot invalidates the entire selection, without an effect.
+  const picked = selection.snapshot === data.crmPayments ? selection.keys : [];
+  const setPicked = (keys: string[]) => setSelection({ snapshot: data.crmPayments, keys });
   const [targetKey, setTargetKey] = useState("");
   const [filter, setFilter] = useState("");
   const moscowToday = new Intl.DateTimeFormat("sv-SE", {timeZone:"Europe/Moscow", year:"numeric", month:"2-digit", day:"2-digit"}).format(new Date());
